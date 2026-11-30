@@ -109,6 +109,33 @@ const CLASSES = [
   { type_id: 'ranks/hot',  type_name: '排行榜' }
 ];
 
+const CHANNEL_SORTS = {
+  key: 'sort', name: '排序', options: [
+    { n: '最新更新', v: 'latest', suffix: '', panel: 'latest' },
+    { n: '当前热播', v: 'hot', suffix: 'hot', panel: 'hot' },
+    { n: '精选推荐', v: 'random', suffix: 'random', panel: 'random' }
+  ]
+};
+
+const CHANNEL_FILTERS = {
+  original: {
+    key: 'type', name: '内容类型', options: [
+      { n: '全部原创', v: 'all', suffix: '', panel: 'drama' },
+      { n: '原创漫剧', v: 'manju', suffix: 'manju', panel: 'comic' },
+      { n: '原创短剧', v: 'duanju', suffix: 'duanju', panel: 'short' }
+    ]
+  },
+  'ai-duanju': CHANNEL_SORTS,
+  'ai-manju': CHANNEL_SORTS,
+  'ranks/hot': {
+    key: 'board', name: '榜单', options: [
+      { n: '热播榜', v: 'hot', route: 'ranks/hot' },
+      { n: '推荐榜', v: 'recommend', route: 'ranks/recommend' },
+      { n: '飙升榜', v: 'potential', route: 'ranks/potential' }
+    ]
+  }
+};
+
 function log(msg) {
   if (!DEBUG) return;
   try {
@@ -324,6 +351,65 @@ function parseGridCards(html, allGrids) {
   }
 
   return list;
+}
+
+function channelGrid(html, panel) {
+  const grids = /<div\b[^>]*\bclass="[^"]*\bhg-card-grid\b[^"]*"[^>]*>/gi;
+  let hasPanels = false;
+  let grid;
+  while ((grid = grids.exec(html)) !== null) {
+    const marker = grid[0].match(/\bdata-channel-panel="([^"]+)"/i);
+    if (!marker) continue;
+    hasPanels = true;
+    if (marker[1] !== panel) continue;
+
+    const divs = /<\/?div\b[^>]*>/gi;
+    divs.lastIndex = grids.lastIndex;
+    let depth = 1;
+    let div;
+    while ((div = divs.exec(html)) !== null) {
+      depth += div[0][1] === '/' ? -1 : 1;
+      if (!depth) {
+        const cards = html.slice(grids.lastIndex, div.index).trim();
+        if (cards) return cards;
+        // 官网首次打开频道时，把其他面板的卡片放在各自的模板中。
+        const template = html.match(new RegExp('<template\\b[^>]*\\bdata-panel-cards="' + panel + '"[^>]*>([\\s\\S]*?)</template>', 'i'));
+        return template ? template[1] : '';
+      }
+    }
+    return '';
+  }
+  return hasPanels ? '' : html;
+}
+
+function channelPagecount(html, url, page) {
+  let pagecount = page;
+  const links = html.match(/<a\b[^>]*\bclass="[^"]*\bhg-pager__(?:page|arrow)\b[^"]*"[^>]*>/g) || [];
+  for (const link of links) {
+    const href = fix((link.match(/\bhref="([^"]+)"/) || [])[1]);
+    if (href.indexOf(url) !== 0) continue;
+    const number = href.slice(url.length).match(/^(\d+)\/$/);
+    if (number) pagecount = Math.max(pagecount, Number(number[1]));
+  }
+  return pagecount;
+}
+
+function filteredChannel(tid, page, extend, filter) {
+  if (typeof extend === 'string') {
+    try { extend = JSON.parse(extend); }
+    catch (e) { extend = null; }
+  }
+  const selected = filter.options.find(option => extend && option.v === extend[filter.key]) || filter.options[0];
+  if (selected.route) {
+    const list = page === 1 ? parseRanks(getHtml(SITE + '/' + selected.route + '/')) : [];
+    return { list: list, page: page, pagecount: page, limit: list.length };
+  }
+
+  const route = selected.suffix ? tid + '/' + selected.suffix : tid;
+  const url = SITE + '/' + route + '/';
+  const html = getHtml(page > 1 ? url + page + '/' : url);
+  const list = parseGridCards(channelGrid(html, selected.panel), false);
+  return { list: list, page: page, pagecount: list.length ? channelPagecount(html, url, page) : page, limit: list.length };
 }
 
 function parseRanks(html) {
@@ -606,12 +692,16 @@ export default {
   },
 
   home(filter) {
-    return JSON.stringify({ class: CLASSES });
+    const filters = {};
+    for (const [tid, { key, name, options }] of Object.entries(CHANNEL_FILTERS)) {
+      filters[tid] = [{ key, name, init: options[0].v, value: options.map(({ n, v }) => ({ n, v })) }];
+    }
+    return JSON.stringify({ class: CLASSES, filters: filters });
   },
 
   homeVod() {
     try {
-      const html = getHtml(SITE + '/');
+      const html = getHtml(SITE + '/recommend');
       return JSON.stringify({ list: parseGridCards(html, true) });
     } catch (e) {
       return JSON.stringify({ list: [] });
@@ -635,6 +725,9 @@ export default {
         if (!name) return JSON.stringify({ list: [], page: page, pagecount: page });
         return JSON.stringify(tagCategory(name, page));
       }
+      if (Object.prototype.hasOwnProperty.call(CHANNEL_FILTERS, route)) {
+        return JSON.stringify(filteredChannel(route, page, extend, CHANNEL_FILTERS[route]));
+      }
       let url;
       if (tid === 'home') {
         url = SITE + '/';
@@ -644,15 +737,6 @@ export default {
       const html = getHtml(url);
       const isRank = String(tid).indexOf('rank') !== -1;
       const list = isRank ? parseRanks(html) : parseGridCards(html, false);
-      if (route === 'original') {
-        let pagecount = page;
-        const links = html.match(/<a\b[^>]*\bclass="[^"]*\bhg-pager__(?:page|arrow)\b[^"]*"[^>]*>/g) || [];
-        for (const link of links) {
-          const number = link.match(/\bhref="(?:https:\/\/huangguoai\.com)?\/original\/(\d+)\/"/);
-          if (number) pagecount = Math.max(pagecount, Number(number[1]));
-        }
-        return JSON.stringify({ list: list, page: page, pagecount: pagecount, limit: list.length });
-      }
       // 排行榜是单页固定列表：站点 /ranks/hot/N/ 在 N>1 时并不分页，只会返回兜底重复内容，
       // 若宣称“有下一页”会让 app 持续请求并追加重复条目（实测第2页==第3页，永不返回空）。
       // 故只有“非排行榜且有数据”才宣称有下一页；普通分类页在下一页返回空时仍会自然终止。
