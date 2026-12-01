@@ -204,12 +204,11 @@ function navigation(html) {
   return { class: classes, filters: filters };
 }
 
-function searchPath(genre, page, extend, keyword) {
+function categoryPath(genre, page, extend) {
   const e = object(extend);
   const pairs = [];
   function add(key, value) { pairs.push(encodeURIComponent(key) + '=' + encodeURIComponent(value)); }
   if (genre && genre !== '全部') add('genre', genre);
-  if (keyword) add('query', keyword);
   const seen = Object.create(null);
   [e.tag1, e.tag2, e.tag3].forEach(function (tag) {
     if (typeof tag === 'string' && tag && !seen[tag]) { add('tags[]', tag); seen[tag] = true; }
@@ -304,15 +303,17 @@ export default {
       if (tid === 'status') { landing = ''; getHtml('/search'); throw new Error('验证已通过，请刷新站点首页以重新加载分类'); }
       if (String(tid).indexOf('genre:') !== 0) throw new Error('无效的 Hanime1 分类');
       const genre = decodeURIComponent(String(tid).slice(6));
-      return JSON.stringify(listing(getHtml(searchPath(genre, page, extend)), page));
+      return JSON.stringify(listing(getHtml(categoryPath(genre, page, extend)), page));
     } catch (e) { return JSON.stringify(failure(page, e)); }
   },
   search(wd, quick, pg) {
     const page = pageNumber(pg);
     const keyword = String(wd || '').trim();
     if (!keyword) return JSON.stringify({ list: [], page: page, pagecount: page, limit: 0 });
-    try { return JSON.stringify(listing(getHtml(searchPath('', page, {}, keyword)), page)); }
-    catch (e) { return JSON.stringify(failure(page, e)); }
+    try {
+      const path = '/search?query=' + encodeURIComponent(keyword) + '&type=&genre=&sort=&date=&duration=';
+      return JSON.stringify(listing(getHtml(page > 1 ? path + '&page=' + page : path), page));
+    } catch (e) { return JSON.stringify(failure(page, e)); }
   },
   detail(id) {
     const key = videoId(id);

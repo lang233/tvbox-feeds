@@ -4,7 +4,7 @@
 
 ## 组合订阅
 
-- [18.json](https://raw.githubusercontent.com/lang233/tvbox-feeds/main/18.json)：黄果短剧、麻豆、韩国Porn、MissAV、Hanime1
+- [18.json](https://raw.githubusercontent.com/lang233/tvbox-feeds/main/18.json)：黄果短剧、麻豆、韩国Porn、MissAV、Hanime1、肉视频
 
 ## 单站点订阅
 
@@ -13,6 +13,7 @@
 - [韩国Porn](https://raw.githubusercontent.com/lang233/tvbox-feeds/main/sites/koreanpornmovie.json)
 - [麻豆](https://raw.githubusercontent.com/lang233/tvbox-feeds/main/sites/madou.json)
 - [MissAV](https://raw.githubusercontent.com/lang233/tvbox-feeds/main/sites/missav.json)
+- [肉视频](https://raw.githubusercontent.com/lang233/tvbox-feeds/main/sites/rou.json)
 
 - 根目录 JSON：组合订阅。
 - `sites/`：单站点订阅，可用于单独导入和排查问题。
