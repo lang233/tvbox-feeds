@@ -167,45 +167,9 @@ function cards(html) {
   return Array.from(list.values());
 }
 
-function recommendationModule(module, tag) {
-  if (tag === 'aside' && heading(module, 2) === '大家正在看') {
-    return anchors(module).flatMap(link => {
-      const id = itemPath(link.href);
-      const name = text((link.body.match(/<span\b[^>]*\bclass="[^"]*\btruncate\b[^"]*"[^>]*>([\s\S]*?)<\/span>/i) || [])[1]);
-      return id && name ? [{ vod_id: id, vod_name: name, vod_pic: '', vod_remarks: '' }] : [];
-    });
-  }
-  if (tag === 'section' && /<h2\b[^>]*\bclass="[^"]*\bart-title\b/i.test(module)) {
-    const links = anchors(module).map(link => itemPath(link.href)).filter(Boolean);
-    const id = links.find(link => link.startsWith('/s/')) || links[0];
-    const name = heading(module, 2);
-    const img = attrs((module.match(/<img\b[^>]*>/i) || [])[0] || '');
-    return id && name ? [{ vod_id: id, vod_name: name, vod_pic: cover(img.src), vod_remarks: '' }] : [];
-  }
-  return cards(module);
-}
-
-function recommendations(html) {
-  const modules = Array.from(html.matchAll(/<(section|aside)\b[^>]*>([\s\S]*?)<\/\1>/gi),
-    ([, tag, module]) => recommendationModule(module, tag.toLowerCase())).filter(module => module.length);
-  const artwork = new Map();
-  for (const item of modules.flat()) {
-    if (item.vod_pic && !artwork.has(item.vod_id)) artwork.set(item.vod_id, item);
-  }
-  const list = [];
-  const seen = new Set();
-  // 客户端首页先展示列表前几项，每轮从各模块取一张未展示的卡片。
-  while (modules.some(module => module.length)) {
-    for (const module of modules) {
-      let item = module.shift();
-      while (item && seen.has(item.vod_id)) item = module.shift();
-      if (!item) continue;
-      const art = artwork.get(item.vod_id);
-      list.push({ ...item, vod_pic: item.vod_pic || art?.vod_pic || '', vod_remarks: item.vod_remarks || art?.vod_remarks || '' });
-      seen.add(item.vod_id);
-    }
-  }
-  return list;
+function sectionByTitle(html, title) {
+  const sections = html.match(/<section\b[^>]*>[\s\S]*?<\/section>/gi) || [];
+  return sections.find(section => heading(section, 2) === title) || '';
 }
 
 function subcategories(path, html) {
@@ -276,10 +240,8 @@ function meta(html, name) {
 }
 
 function episodes(html) {
-  const sections = html.match(/<section\b[^>]*>[\s\S]*?<\/section>/gi) || [];
-  const section = sections.find(block => heading(block, 2) === '選集') || '';
   const list = new Map();
-  for (const link of anchors(section)) {
+  for (const link of anchors(sectionByTitle(html, '選集'))) {
     const id = itemPath(link.href);
     if (id && id.startsWith('/v/') && !list.has(id)) {
       const label = text(link.body.replace(/<small\b[^>]*>[\s\S]*?<\/small>/gi, ''));
@@ -301,7 +263,8 @@ export default {
   },
 
   homeVod() {
-    return JSON.stringify({ list: recommendations(main(get('/home'))) });
+    const section = sectionByTitle(main(get('/home')), '國產AV');
+    return JSON.stringify({ list: cards(section).slice(0, 10) });
   },
 
   category(tid, pg, filter, extend) {
