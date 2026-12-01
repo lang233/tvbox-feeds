@@ -251,6 +251,261 @@ function episodes(html) {
   return Array.from(list, ([id, name]) => name.replace(/[#$]/g, ' ') + '$' + id);
 }
 
+const BASE64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+const PNG_SIGNATURE = [137, 80, 78, 71, 13, 10, 26, 10];
+const MAX_MEDIA_BYTES = 16 * 1024 * 1024;
+const PLAYLIST_TYPE = 'application/vnd.apple.mpegurl';
+
+function mediaBytes(value) {
+  if (value instanceof ArrayBuffer) return new Uint8Array(value);
+  if (value instanceof Uint8Array) return value;
+  if (Array.isArray(value)) return Uint8Array.from(value);
+  if (typeof value !== 'string' || value.length > Math.ceil(MAX_MEDIA_BYTES / 3) * 4 ||
+      value.length % 4 || !/^[A-Za-z0-9+/]+={0,2}$/.test(value)) {
+    throw new Error('invalid binary response');
+  }
+  const bytes = new Uint8Array(value.length / 4 * 3 - (value.endsWith('==') ? 2 : value.endsWith('=') ? 1 : 0));
+  for (let i = 0, j = 0; i < value.length; i += 4) {
+    const a = BASE64.indexOf(value[i]);
+    const b = BASE64.indexOf(value[i + 1]);
+    const c = BASE64.indexOf(value[i + 2]);
+    const d = BASE64.indexOf(value[i + 3]);
+    bytes[j++] = (a << 2) | (b >> 4);
+    if (c >= 0) bytes[j++] = (b << 4) | (c >> 2);
+    if (d >= 0) bytes[j++] = (c << 6) | d;
+  }
+  return bytes;
+}
+
+function mediaBase64(bytes) {
+  let result = '';
+  let part = '';
+  for (let i = 0; i < bytes.length; i += 3) {
+    const a = bytes[i], b = bytes[i + 1] || 0, c = bytes[i + 2] || 0;
+    part += BASE64[a >> 2] + BASE64[((a & 3) << 4) | (b >> 4)] +
+      (i + 1 < bytes.length ? BASE64[((b & 15) << 2) | (c >> 6)] : '=') +
+      (i + 2 < bytes.length ? BASE64[c & 63] : '=');
+    if (part.length >= 4096) {
+      result += part;
+      part = '';
+    }
+  }
+  return result + part;
+}
+
+// QuickJS in 影视仓 does not expose DecompressionStream. PNG payloads use zlib.
+function inflateMedia(data) {
+  const header = (data[0] << 8) | data[1];
+  if (data.length < 6 || (data[0] & 15) !== 8 || (data[0] >> 4) > 7 ||
+      header % 31 || (data[1] & 32)) throw new Error('invalid zlib header');
+  let bit = 16;
+  const end = (data.length - 4) * 8;
+  let output = new Uint8Array(4096);
+  let size = 0;
+  function read(count) {
+    if (bit + count > end) throw new Error('truncated deflate block');
+    let value = 0;
+    for (let i = 0; i < count; i++, bit++) value |= ((data[bit >> 3] >> (bit & 7)) & 1) << i;
+    return value;
+  }
+  function tree(lengths) {
+    const counts = Array(16).fill(0);
+    const tables = Array.from({ length: 16 }, () => []);
+    for (const length of lengths) if (length) counts[length]++;
+    let code = 0;
+    for (let length = 1; length <= 15; length++) {
+      code = (code + counts[length - 1]) << 1;
+      if (code + counts[length] > (1 << length)) throw new Error('invalid Huffman tree');
+      let next = code;
+      lengths.forEach((size, symbol) => { if (size === length) tables[length][next++] = symbol; });
+    }
+    return tables;
+  }
+  function symbol(tables) {
+    let code = 0;
+    for (let length = 1; length <= 15; length++) {
+      code = code * 2 + read(1);
+      const value = tables[length][code];
+      if (value !== undefined) return value;
+    }
+    throw new Error('invalid Huffman code');
+  }
+  function dynamicTrees() {
+    const literals = read(5) + 257;
+    const distances = read(5) + 1;
+    const codes = read(4) + 4;
+    const order = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+    const lengths = Array(19).fill(0);
+    for (let i = 0; i < codes; i++) lengths[order[i]] = read(3);
+    const encoding = tree(lengths);
+    const combined = [];
+    while (combined.length < literals + distances) {
+      const code = symbol(encoding);
+      if (code < 16) {
+        combined.push(code);
+        continue;
+      }
+      if (code === 16 && !combined.length) throw new Error('invalid Huffman repeat');
+      const value = code === 16 ? combined[combined.length - 1] : 0;
+      const count = code === 16 ? read(2) + 3 : code === 17 ? read(3) + 3 : read(7) + 11;
+      if (combined.length + count > literals + distances) throw new Error('invalid Huffman length');
+      for (let i = 0; i < count; i++) combined.push(value);
+    }
+    return [tree(combined.slice(0, literals)), tree(combined.slice(literals))];
+  }
+
+  const lengthBase = [
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59,
+    67, 83, 99, 115, 131, 163, 195, 227, 258
+  ];
+  const distanceBase = [
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385,
+    513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577
+  ];
+  const append = byte => {
+    if (size === MAX_MEDIA_BYTES) throw new Error('deflate result too large');
+    if (size === output.length) {
+      const grown = new Uint8Array(output.length * 2);
+      grown.set(output);
+      output = grown;
+    }
+    output[size++] = byte;
+  };
+  let final;
+  do {
+    final = read(1);
+    const type = read(2);
+    if (type === 0) {
+      bit = Math.ceil(bit / 8) * 8;
+      const length = read(16);
+      if ((length ^ read(16)) !== 65535) throw new Error('invalid deflate block length');
+      for (let i = 0; i < length; i++) append(read(8));
+      continue;
+    }
+    if (type === 3) throw new Error('invalid deflate block type');
+    const [literals, distances] = type === 1 ? [
+      tree(Array.from({ length: 288 }, (_, i) => i < 144 ? 8 : i < 256 ? 9 : i < 280 ? 7 : 8)),
+      tree(Array(32).fill(5))
+    ] : dynamicTrees();
+    for (;;) {
+      const code = symbol(literals);
+      if (code < 256) append(code);
+      else if (code === 256) break;
+      else {
+        const index = code - 257;
+        if (index >= lengthBase.length) throw new Error('invalid match length');
+        const length = lengthBase[index] + read(index < 8 || index === 28 ? 0 : (index >> 2) - 1);
+        const back = symbol(distances);
+        if (back >= distanceBase.length) throw new Error('invalid match distance');
+        const distance = distanceBase[back] + read(back < 4 ? 0 : (back >> 1) - 1);
+        if (distance > size) throw new Error('match outside deflate window');
+        for (let i = 0; i < length; i++) append(output[size - distance]);
+      }
+    }
+  } while (!final);
+
+  let a = 1, b = 0;
+  for (let i = 0; i < size; i++) {
+    a = (a + output[i]) % 65521;
+    b = (b + a) % 65521;
+  }
+  const check = new DataView(data.buffer, data.byteOffset, data.byteLength).getUint32(data.length - 4);
+  if (b * 65536 + a !== check) throw new Error('invalid zlib checksum');
+  return output.subarray(0, size);
+}
+
+function unwrapMedia(bytes) {
+  if (bytes.length > MAX_MEDIA_BYTES || !PNG_SIGNATURE.every((byte, i) => bytes[i] === byte)) {
+    throw new Error('invalid media PNG');
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  for (let offset = 8; offset + 12 <= bytes.length;) {
+    const length = view.getUint32(offset);
+    const start = offset + 8;
+    const end = start + length;
+    if (end + 4 > bytes.length) break;
+    if (view.getUint32(offset + 4) === 0x726f5564 && length > 1) { // roUd
+      const flags = bytes[start];
+      if (flags > 1) throw new Error('unsupported media flags');
+      const payload = bytes.subarray(start + 1, end);
+      return flags ? inflateMedia(payload) : payload;
+    }
+    offset = end + 4;
+  }
+  throw new Error('missing media chunk');
+}
+
+function mediaId(value) {
+  return typeof value === 'string' && /^[a-z0-9_-]{1,100}$/i.test(value) ? value : '';
+}
+
+function segmentUrl(url, id) {
+  if (typeof url !== 'string' || url.length > 2048) return false;
+  const match = /^https:\/\/(?:v[1-4]\.)?(?:qimg55|cuhq61|rivd54)\.xyz\/hls\/([a-z0-9_-]+)\/[a-z0-9_-]+\/[a-z0-9_.-]+\.png\?[^#\s]+$/i.exec(url);
+  return match && match[1] === id;
+}
+
+function mediaProxyUrl(id, segment) {
+  const base = getProxy(true);
+  if (!base) throw new Error('local media proxy unavailable');
+  return base + (base.includes('?') ? '&' : '?') + 'siteKey=rou&id=' + id +
+    (segment ? '&file=segment.ts&segment=' + encodeURIComponent(segment) : '&file=index.m3u8');
+}
+
+function rewritePlaylist(bytes, id) {
+  if (bytes.length > 1024 * 1024) throw new Error('playlist too large');
+  let playlist = '';
+  for (const byte of bytes) playlist += String.fromCharCode(byte);
+  if (!playlist.startsWith('#EXTM3U\n') && !playlist.startsWith('#EXTM3U\r\n')) throw new Error('invalid playlist');
+  let segments = 0;
+  const rewritten = playlist.split(/\r?\n/).map(line => {
+    const value = line.trim();
+    if (!value) return '';
+    if (value.startsWith('#')) {
+      if (/URI\s*=|^#EXT-X-(?:KEY|STREAM-INF):/i.test(value)) throw new Error('unsupported playlist');
+      return value;
+    }
+    if (!segmentUrl(value, id)) throw new Error('unexpected media origin');
+    segments++;
+    return mediaProxyUrl(id, value);
+  }).join('\n');
+  if (!segments) throw new Error('empty playlist');
+  return rewritten;
+}
+
+function proxyMedia(params) {
+  const id = mediaId(params && params.id);
+  const segment = params && params.segment;
+  if (!id || (segment && !segmentUrl(segment, id))) return [400, 'text/plain', 'Invalid media request'];
+  const url = segment || SITE + '/api/hls/' + id;
+  let response;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      response = req(url, {
+        method: 'get', headers: { 'User-Agent': UA, Referer: SITE + '/', Origin: SITE },
+        buffer: 2, timeout: 10000
+      });
+    } catch (error) {
+      response = undefined;
+    }
+    const status = Number(response && response.code);
+    if (status >= 200 && status < 500 && status !== 408) break;
+  }
+  // 影视仓 3.3.9 的本地 HTTP 服务无法返回 502。
+  if (!response || Number(response.code) !== 200) return [500, 'text/plain', 'Media upstream unavailable'];
+  try {
+    const payload = unwrapMedia(mediaBytes(response.content));
+    if (segment) {
+      if (payload[0] !== 0x47 || payload[188] !== 0x47) throw new Error('invalid MPEG-TS');
+      return [200, 'video/mp2t', mediaBase64(payload), { 'Cache-Control': 'no-store' }, 1];
+    }
+    const playlist = rewritePlaylist(payload, id);
+    return [200, PLAYLIST_TYPE, playlist, { 'Cache-Control': 'no-store' }];
+  } catch (error) {
+    return [500, 'text/plain', 'Invalid media response'];
+  }
+}
+
 export default {
   init(ext) {
     pageRequest.init(ext);
@@ -303,7 +558,14 @@ export default {
 
   play(flag, id) {
     const path = itemPath(id);
-    if (!path.startsWith('/v/')) return JSON.stringify({ parse: 0, url: '' });
-    return JSON.stringify({ parse: 1, url: SITE + path, header: { 'User-Agent': UA, Referer: SITE + path } });
-  }
+    const video = path.startsWith('/v/') && mediaId(path.slice(3));
+    if (!video) return JSON.stringify({ parse: 0, url: '' });
+    try {
+      return JSON.stringify({ parse: 0, url: mediaProxyUrl(video), format: PLAYLIST_TYPE });
+    } catch (error) {
+      return JSON.stringify({ parse: 1, url: SITE + path, header: { 'User-Agent': UA, Referer: SITE + path } });
+    }
+  },
+
+  proxy: proxyMedia
 };
