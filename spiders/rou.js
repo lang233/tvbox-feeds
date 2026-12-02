@@ -255,6 +255,9 @@ const BASE64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/
 const PNG_SIGNATURE = [137, 80, 78, 71, 13, 10, 26, 10];
 const MAX_MEDIA_BYTES = 16 * 1024 * 1024;
 const PLAYLIST_TYPE = 'application/vnd.apple.mpegurl';
+const MAX_PLAYLISTS = 8;
+const mediaPlaylists = new Map();
+let playlistSequence = 0;
 
 function mediaBytes(value) {
   if (value instanceof ArrayBuffer) return new Uint8Array(value);
@@ -441,15 +444,15 @@ function mediaId(value) {
 
 function segmentUrl(url, id) {
   if (typeof url !== 'string' || url.length > 2048) return false;
-  const match = /^https:\/\/(?:v[1-4]\.)?(?:qimg55|cuhq61|rivd54)\.xyz\/hls\/([a-z0-9_-]+)\/[a-z0-9_-]+\/[a-z0-9_.-]+\.png\?[^#\s]+$/i.exec(url);
+  const match = /^https:\/\/(?:v[1-4]\.)?[a-z]{4}\d{2}\.xyz\/hls\/([a-z0-9_-]+)\/[a-z0-9_-]+\/[a-z0-9_.-]+\.png\?[^#\s]+$/i.exec(url);
   return match && match[1] === id;
 }
 
-function mediaProxyUrl(id, segment) {
+function mediaProxyUrl(id, playlist, index) {
   const base = getProxy(true);
   if (!base) throw new Error('local media proxy unavailable');
   return base + (base.includes('?') ? '&' : '?') + 'siteKey=rou&id=' + id +
-    (segment ? '&file=segment.ts&segment=' + encodeURIComponent(segment) : '&file=index.m3u8');
+    (index === undefined ? '&file=index.m3u8' : '&file=segment.ts&playlist=' + playlist + '&segment=' + index);
 }
 
 function rewritePlaylist(bytes, id) {
@@ -457,7 +460,8 @@ function rewritePlaylist(bytes, id) {
   let playlist = '';
   for (const byte of bytes) playlist += String.fromCharCode(byte);
   if (!playlist.startsWith('#EXTM3U\n') && !playlist.startsWith('#EXTM3U\r\n')) throw new Error('invalid playlist');
-  let segments = 0;
+  const key = String(++playlistSequence);
+  const segments = [];
   const rewritten = playlist.split(/\r?\n/).map(line => {
     const value = line.trim();
     if (!value) return '';
@@ -466,17 +470,30 @@ function rewritePlaylist(bytes, id) {
       return value;
     }
     if (!segmentUrl(value, id)) throw new Error('unexpected media origin');
-    segments++;
-    return mediaProxyUrl(id, value);
+    const index = segments.length;
+    segments.push(value);
+    return mediaProxyUrl(id, key, index);
   }).join('\n');
-  if (!segments) throw new Error('empty playlist');
+  if (!segments.length) throw new Error('empty playlist');
+  // Keep the signed URLs in memory, and only let the player request an index in this manifest.
+  mediaPlaylists.set(key, { id, segments });
+  if (mediaPlaylists.size > MAX_PLAYLISTS) mediaPlaylists.delete(mediaPlaylists.keys().next().value);
   return rewritten;
 }
 
 function proxyMedia(params) {
   const id = mediaId(params && params.id);
-  const segment = params && params.segment;
-  if (!id || (segment && !segmentUrl(segment, id))) return [400, 'text/plain', 'Invalid media request'];
+  if (!id) return [400, 'text/plain', 'Invalid media request'];
+  let segment;
+  if (params.segment !== undefined || params.playlist !== undefined) {
+    const playlist = mediaPlaylists.get(String(params.playlist));
+    const index = String(params.segment);
+    if (!playlist || playlist.id !== id || !/^\d{1,6}$/.test(index)) {
+      return [400, 'text/plain', 'Invalid media request'];
+    }
+    segment = playlist.segments[Number(index)];
+    if (!segment) return [400, 'text/plain', 'Invalid media request'];
+  }
   const url = segment || SITE + '/api/hls/' + id;
   let response;
   for (let attempt = 0; attempt < 2; attempt++) {
@@ -510,6 +527,7 @@ export default {
   init(ext) {
     pageRequest.init(ext);
     children.clear();
+    mediaPlaylists.clear();
     library = '';
   },
 
