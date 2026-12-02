@@ -273,12 +273,17 @@ function episodes(html) {
 }
 
 const BASE64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+const BASE64_CHARS = Uint8Array.from(BASE64, char => char.charCodeAt(0));
+const BASE64_VALUES = new Uint8Array(128);
+for (let i = 0; i < BASE64_CHARS.length; i++) BASE64_VALUES[BASE64_CHARS[i]] = i;
 const PNG_SIGNATURE = [137, 80, 78, 71, 13, 10, 26, 10];
 const MAX_MEDIA_BYTES = 16 * 1024 * 1024;
 const PLAYLIST_TYPE = 'application/vnd.apple.mpegurl';
 const MAX_PLAYLISTS = 8;
+const MAX_RETRY_BODY = 8 * 1024 * 1024;
 const mediaPlaylists = new Map();
 let playlistSequence = 0;
+let lastSegment;
 
 function mediaBytes(value) {
   if (value instanceof ArrayBuffer) return new Uint8Array(value);
@@ -288,33 +293,50 @@ function mediaBytes(value) {
       value.length % 4 || !/^[A-Za-z0-9+/]+={0,2}$/.test(value)) {
     throw new Error('invalid binary response');
   }
-  const bytes = new Uint8Array(value.length / 4 * 3 - (value.endsWith('==') ? 2 : value.endsWith('=') ? 1 : 0));
-  for (let i = 0, j = 0; i < value.length; i += 4) {
-    const a = BASE64.indexOf(value[i]);
-    const b = BASE64.indexOf(value[i + 1]);
-    const c = BASE64.indexOf(value[i + 2]);
-    const d = BASE64.indexOf(value[i + 3]);
-    bytes[j++] = (a << 2) | (b >> 4);
-    if (c >= 0) bytes[j++] = (b << 4) | (c >> 2);
-    if (d >= 0) bytes[j++] = (c << 6) | d;
+  if (typeof Uint8Array.fromBase64 === 'function') return Uint8Array.fromBase64(value);
+  const padding = value.endsWith('==') ? 2 : value.endsWith('=') ? 1 : 0;
+  const bytes = new Uint8Array(value.length / 4 * 3 - padding);
+  const end = value.length - (padding ? 4 : 0);
+  for (let i = 0, j = 0; i < end; i += 4, j += 3) {
+    const a = BASE64_VALUES[value.charCodeAt(i)];
+    const b = BASE64_VALUES[value.charCodeAt(i + 1)];
+    const c = BASE64_VALUES[value.charCodeAt(i + 2)];
+    const d = BASE64_VALUES[value.charCodeAt(i + 3)];
+    bytes[j] = (a << 2) | (b >> 4);
+    bytes[j + 1] = (b << 4) | (c >> 2);
+    bytes[j + 2] = (c << 6) | d;
+  }
+  if (padding) {
+    const j = end / 4 * 3;
+    const a = BASE64_VALUES[value.charCodeAt(end)];
+    const b = BASE64_VALUES[value.charCodeAt(end + 1)];
+    bytes[j] = (a << 2) | (b >> 4);
+    if (padding === 1) bytes[j + 1] = (b << 4) | (BASE64_VALUES[value.charCodeAt(end + 2)] >> 2);
   }
   return bytes;
 }
 
 function mediaBase64(bytes) {
-  let result = '';
-  let part = '';
-  for (let i = 0; i < bytes.length; i += 3) {
-    const a = bytes[i], b = bytes[i + 1] || 0, c = bytes[i + 2] || 0;
-    part += BASE64[a >> 2] + BASE64[((a & 3) << 4) | (b >> 4)] +
-      (i + 1 < bytes.length ? BASE64[((b & 15) << 2) | (c >> 6)] : '=') +
-      (i + 2 < bytes.length ? BASE64[c & 63] : '=');
-    if (part.length >= 4096) {
-      result += part;
-      part = '';
+  if (typeof bytes.toBase64 === 'function') return bytes.toBase64();
+  // Build ASCII in a reusable buffer to avoid allocating strings for every three bytes.
+  const chunk = new Uint8Array(8192);
+  const parts = [];
+  let i = 0;
+  while (i < bytes.length) {
+    let j = 0;
+    for (; j < chunk.length && i < bytes.length; i += 3, j += 4) {
+      const a = bytes[i], b = i + 1 < bytes.length ? bytes[i + 1] : 0;
+      const c = i + 2 < bytes.length ? bytes[i + 2] : 0;
+      chunk[j] = BASE64_CHARS[a >> 2];
+      chunk[j + 1] = BASE64_CHARS[((a & 3) << 4) | (b >> 4)];
+      chunk[j + 2] = BASE64_CHARS[((b & 15) << 2) | (c >> 6)];
+      chunk[j + 3] = BASE64_CHARS[c & 63];
     }
+    if (i > bytes.length) chunk[j - 1] = 61; // '='
+    if (i > bytes.length + 1) chunk[j - 2] = 61;
+    parts.push(String.fromCharCode.apply(null, chunk.subarray(0, j)));
   }
-  return result + part;
+  return parts.join('');
 }
 
 // QuickJS in 影视仓 does not expose DecompressionStream. PNG payloads use zlib.
@@ -472,7 +494,8 @@ function segmentUrl(url, id) {
 function mediaProxyUrl(id, playlist, index) {
   const base = getProxy(true);
   if (!base) throw new Error('local media proxy unavailable');
-  return base + (base.includes('?') ? '&' : '?') + 'siteKey=rou&id=' + id +
+  // 影视仓 TV 2026 在指定 siteKey 时不会调用当前 QuickJS 爬虫。
+  return base + (base.includes('?') ? '&' : '?') + 'id=' + id +
     (index === undefined ? '&file=index.m3u8' : '&file=segment.ts&playlist=' + playlist + '&segment=' + index);
 }
 
@@ -506,14 +529,20 @@ function proxyMedia(params) {
   const id = mediaId(params && params.id);
   if (!id) return [400, 'text/plain', 'Invalid media request'];
   let segment;
+  let retryKey;
   if (params.segment !== undefined || params.playlist !== undefined) {
-    const playlist = mediaPlaylists.get(String(params.playlist));
+    const playlistKey = String(params.playlist);
+    const playlist = mediaPlaylists.get(playlistKey);
     const index = String(params.segment);
     if (!playlist || playlist.id !== id || !/^\d{1,6}$/.test(index)) {
       return [400, 'text/plain', 'Invalid media request'];
     }
     segment = playlist.segments[Number(index)];
     if (!segment) return [400, 'text/plain', 'Invalid media request'];
+    retryKey = playlistKey + ':' + Number(index);
+    if (lastSegment && lastSegment.key === retryKey) {
+      return [200, 'video/mp2t', lastSegment.body, { 'Cache-Control': 'no-store' }, 1];
+    }
   }
   const url = segment || SITE + '/api/hls/' + id;
   let response;
@@ -535,7 +564,10 @@ function proxyMedia(params) {
     const payload = unwrapMedia(mediaBytes(response.content));
     if (segment) {
       if (payload[0] !== 0x47 || payload[188] !== 0x47) throw new Error('invalid MPEG-TS');
-      return [200, 'video/mp2t', mediaBase64(payload), { 'Cache-Control': 'no-store' }, 1];
+      const body = mediaBase64(payload);
+      // A player can time out while QuickJS finishes a segment and then request it again.
+      lastSegment = body.length <= MAX_RETRY_BODY ? { key: retryKey, body } : undefined;
+      return [200, 'video/mp2t', body, { 'Cache-Control': 'no-store' }, 1];
     }
     const playlist = rewritePlaylist(payload, id);
     return [200, PLAYLIST_TYPE, playlist, { 'Cache-Control': 'no-store' }];
@@ -549,6 +581,7 @@ export default {
     pageRequest.init(ext);
     children.clear();
     mediaPlaylists.clear();
+    lastSegment = undefined;
     library = '';
   },
 
