@@ -177,8 +177,12 @@ function subcategories(path, html) {
   const group = (main(html).match(/<span\b[^>]*>\s*片商\s*\/\s*子標籤\s*<\/span>([\s\S]*?)<\/div>/i) || [])[1] || '';
   const options = new Map();
   for (const link of anchors(group)) {
-    const name = text(link.body);
-    if (tagPath(link.href) && link.href !== path && name) options.set(link.href, name);
+    if (!tagPath(link.href) || link.href === path) continue;
+    const countSpan = /<span\b[^>]*>([^<]*)<\/span>\s*$/i.exec(link.body);
+    const count = countSpan ? text(countSpan[1]) : '';
+    const hasCount = /^(?:\d+|\d{1,3}(?:,\d{3})+)$/.test(count);
+    const name = text(hasCount ? link.body.slice(0, countSpan.index) : link.body);
+    if (name) options.set(link.href, hasCount ? name + '(' + count.replace(/,/g, '') + ')' : name);
   }
   const values = Array.from(options, ([v, n]) => ({ n, v }));
   children.set(path, values);
