@@ -149,6 +149,20 @@ function cover(value) {
   return /^\/[^/\s][^\s]*$/.test(value || '') ? SITE + value : '';
 }
 
+function cardBadge(html) {
+  for (const match of html.matchAll(/<span\b[^>]*>([^<]+)<\/span>/gi)) {
+    const label = text(match[1]);
+    if (/^(?:\d+(?::\d{1,2}){1,2}|\d+\s*集)$/.test(label)) return label;
+    const duration = /^(?:(\d+)小[時时])?(?:(\d+)分)?(?:(\d+)秒)?$/.exec(label);
+    if (duration && label) {
+      const [, hours, minutes = '0', seconds = '0'] = duration;
+      const time = minutes.padStart(2, '0') + ':' + seconds.padStart(2, '0');
+      return hours ? hours + ':' + time : time;
+    }
+  }
+  return '';
+}
+
 function cards(html) {
   const list = new Map();
   for (const link of anchors(html)) {
@@ -157,11 +171,14 @@ function cards(html) {
     const title = heading(link.body, 3);
     const img = attrs((link.body.match(/<img\b[^>]*>/i) || [])[0] || '');
     if (title && img.src) {
-      const badge = (link.body.match(/<span\b[^>]*>\s*(\d+(?::\d+){1,2}|\d+\s*集)\s*<\/span>/i) || [])[1];
+      const badge = cardBadge(link.body);
       const pic = cover(img.src);
       const previous = list.get(id);
-      if (!previous) list.set(id, { vod_id: id, vod_name: title, vod_pic: pic, vod_remarks: text(badge) });
-      else if (!previous.vod_pic && pic) previous.vod_pic = pic;
+      if (!previous) list.set(id, { vod_id: id, vod_name: title, vod_pic: pic, vod_remarks: badge });
+      else {
+        if (!previous.vod_pic && pic) previous.vod_pic = pic;
+        if (!previous.vod_remarks && badge) previous.vod_remarks = badge;
+      }
     }
   }
   return Array.from(list.values());
